@@ -447,10 +447,16 @@ impl Agent {
         &self,
         effective_id: EffectiveId,
         serialized_bytes: Vec<u8>,
+        asynchronous: bool,
     ) -> Result<TransportCallResponse, AgentError> {
         match effective_id {
-            EffectiveId::Canister(p) => self.call_endpoint(p, serialized_bytes).await,
-            EffectiveId::Subnet(p) => self.call_subnet_endpoint(p, serialized_bytes).await,
+            EffectiveId::Canister(p) => {
+                self.call_endpoint(p, serialized_bytes, asynchronous).await
+            }
+            EffectiveId::Subnet(p) => {
+                self.call_subnet_endpoint(p, serialized_bytes, asynchronous)
+                    .await
+            }
         }
     }
 
@@ -472,9 +478,17 @@ impl Agent {
         &self,
         effective_canister_id: Principal,
         serialized_bytes: Vec<u8>,
+        asynchronous: bool,
     ) -> Result<TransportCallResponse, AgentError> {
         let _permit = self.concurrent_requests_semaphore.acquire().await;
-        let endpoint = format!("api/v4/canister/{}/call", effective_canister_id.to_text());
+        // The v2 endpoint is the asynchronous flavor: it responds with
+        // 202 Accepted once the message is accepted, where v4 holds the
+        // connection until the certified response is available.
+        let version = if asynchronous { "v2" } else { "v4" };
+        let endpoint = format!(
+            "api/{version}/canister/{}/call",
+            effective_canister_id.to_text()
+        );
         let (status_code, response_body) = self
             .execute(Method::POST, &endpoint, Some(serialized_bytes))
             .await?;
@@ -490,9 +504,11 @@ impl Agent {
         &self,
         subnet_id: Principal,
         serialized_bytes: Vec<u8>,
+        asynchronous: bool,
     ) -> Result<TransportCallResponse, AgentError> {
         let _permit = self.concurrent_requests_semaphore.acquire().await;
-        let endpoint = format!("api/v4/subnet/{}/call", subnet_id.to_text());
+        let version = if asynchronous { "v2" } else { "v4" };
+        let endpoint = format!("api/{version}/subnet/{}/call", subnet_id.to_text());
         let (status_code, response_body) = self
             .execute(Method::POST, &endpoint, Some(serialized_bytes))
             .await?;
@@ -696,6 +712,7 @@ impl Agent {
         method_name: String,
         arg: Vec<u8>,
         ingress_expiry_datetime: Option<u64>,
+        asynchronous: bool,
     ) -> Result<CallResponse<(Vec<u8>, Certificate)>, AgentError> {
         let nonce = self.nonce_factory.generate();
         let content = self.update_content(
@@ -713,7 +730,7 @@ impl Agent {
         let serialized_bytes = sign_envelope(&content, self.identity.clone())?;
 
         let response_body = self
-            .call_endpoint(effective_canister_id, serialized_bytes)
+            .call_endpoint(effective_canister_id, serialized_bytes, asynchronous)
             .await?;
 
         match response_body {
@@ -787,7 +804,9 @@ impl Agent {
         });
         let request_id = to_request_id(&envelope.content)?;
 
-        let response_body = self.call_endpoint_for(effective_id, signed_update).await?;
+        let response_body = self
+            .call_endpoint_for(effective_id, signed_update, false)
+            .await?;
 
         match response_body {
             TransportCallResponse::Replied { certificate } => {
@@ -2124,6 +2143,9 @@ pub struct UpdateBuilder<'agent> {
     pub arg: Vec<u8>,
     /// The Unix timestamp that the request will expire at.
     pub ingress_expiry_datetime: Option<u64>,
+    /// Whether to submit via the asynchronous `/api/v2/.../call` endpoint.
+    /// See [`with_asynchronous_call`](Self::with_asynchronous_call).
+    pub asynchronous_call: bool,
 }
 
 impl<'agent> UpdateBuilder<'agent> {
@@ -2136,6 +2158,7 @@ impl<'agent> UpdateBuilder<'agent> {
             method_name,
             arg: vec![],
             ingress_expiry_datetime: None,
+            asynchronous_call: false,
         }
     }
 
@@ -2167,6 +2190,19 @@ impl<'agent> UpdateBuilder<'agent> {
         self
     }
 
+    /// Submit this call via the asynchronous `/api/v2/<scope>/call` endpoint
+    // instead of the default synchronous `/api/v4/<scope>/call` endpoint.
+    //
+    // The asynchronous endpoint responds with `202 Accepted` as soon as the
+    // IC has accepted the ingress message, rather than holding the
+    // connection open until the certified response is available. The
+    // resulting [`CallResponse`] is therefore always [`CallResponse::Poll`],
+    // making message acceptance observable before execution completes.
+    pub fn with_asynchronous_call(mut self) -> Self {
+        self.asynchronous_call = true;
+        self
+    }
+
     /// Make an update call. This will call `request_status` on the `RequestId` in a loop and return
     /// the response as a byte vector.
     pub async fn call_and_wait(self) -> Result<Vec<u8>, AgentError> {
@@ -2185,6 +2221,7 @@ impl<'agent> UpdateBuilder<'agent> {
                     self.method_name,
                     self.arg,
                     self.ingress_expiry_datetime,
+                    self.asynchronous_call,
                 )
                 .await
         };
