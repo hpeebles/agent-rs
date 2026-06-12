@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+* `ic-agent`: Added `UpdateBuilder::with_asynchronous_call`, which routes the update through the asynchronous `/api/v2/<scope>/call` endpoint instead of the default synchronous `/api/v4/<scope>/call` endpoint. The v2 endpoint responds with `202 Accepted` as soon as the IC accepts the ingress message rather than holding the connection until the certified response is ready, so the resulting `CallResponse` is always `CallResponse::Poll` — useful when callers want to observe message acceptance before execution completes.
+
 ## [0.47.3] - 2026-05-15
 
 * `ic-agent`: Added the `EffectiveId` enum (`Canister(Principal)` | `Subnet(Principal)`) and widened `Agent::update_signed`, `query_signed`, `request_status_signed`, `request_status_raw`, `wait`, `wait_signed`, `read_state_raw`, `verify`, and `sign_request_status` to accept `impl Into<EffectiveId>`. Passing a bare `Principal` is unchanged (treated as `EffectiveId::Canister(_)`); passing `EffectiveId::Subnet(_)` routes to the subnet-scoped HTTP endpoints (`/api/v4/subnet/<id>/call`, `/api/v3/subnet/<id>/read_state`, `/api/v3/subnet/<id>/query`) introduced in IC interface spec 0.60.0.
